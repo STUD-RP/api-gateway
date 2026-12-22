@@ -11,7 +11,7 @@ RGPD, points à valider) est dans le document « STUD'RP – Stratégie d'échan
 
 ```
 contracts/
-  gateway.openapi.yaml   Gateway : connexion, publication et journal des événements,
+  gateway.openapi.yaml   Gateway : identité, publication et journal des événements,
                          santé + catalogue des 18 événements (section `webhooks`)
   stud.openapi.yaml      STUD : étudiants, adhésions, comptes, alumni, RGPD
   back.openapi.yaml      ASSO BACK : catalogue, événements, stock, achats, comptabilité
@@ -63,8 +63,29 @@ Prism renvoie les exemples des contrats. Pour forcer un cas d'erreur, ajouter l'
    (`sha256=` + HMAC-SHA256 hexadécimal du **corps brut** avec son secret webhook),
    ignorer un `id` déjà traité, répondre `200` en moins de 5 s puis traiter.
 3. Refuser toute requête sans le bon `X-Gateway-Secret`, et lire l'identité dans
-   `X-User-Id`, `X-User-Role`, `X-Association` (posés par la gateway).
-4. Publier ses événements avec `POST /api/events` sur la gateway (en-tête `X-Api-Key`).
+   `X-User-Id`, `X-User-Roles`, `X-Association` (posés par la gateway).
+   `X-User-Roles` est une **liste** séparée par des virgules (`BUREAU,STUDENT`) : tester la
+   présence d'un rôle, jamais l'égalité de la chaîne entière.
+4. Appeler la gateway (autres services, `POST /api/events`) avec un **jeton de service**
+   Keycloak, obtenu en `client_credentials` avec son client `{service}-service`.
+
+## Authentification
+
+L'identité est gérée par Keycloak, dans le dépôt
+[STUD-RP/keycloak-auth](https://github.com/STUD-RP/keycloak-auth) : comptes, mots de passe,
+OTP, rôles par association et clients des services. Aucun service ne stocke de mot de passe.
+Guides d'intégration :
+
+| Pour | Guide |
+|---|---|
+| Les fronts (connexion PKCE) | [fronts.md](https://github.com/STUD-RP/keycloak-auth/blob/main/docs/integration/fronts.md) |
+| Tous les services (jeton de service, en-têtes) | [services.md](https://github.com/STUD-RP/keycloak-auth/blob/main/docs/integration/services.md) |
+| STUD (comptes étudiants) | [stud.md](https://github.com/STUD-RP/keycloak-auth/blob/main/docs/integration/stud.md) |
+| ADMIN (associations et bureaux) | [admin.md](https://github.com/STUD-RP/keycloak-auth/blob/main/docs/integration/admin.md) |
+| La gateway (vérification des jetons) | [gateway.md](https://github.com/STUD-RP/keycloak-auth/blob/main/docs/integration/gateway.md) |
+
+Une opération marquée `x-studrp-allow-non-member: true` accepte un utilisateur connecté qui
+n'est pas membre de l'association ; partout ailleurs, la gateway répond `403`.
 
 ## Portail de documentation
 
