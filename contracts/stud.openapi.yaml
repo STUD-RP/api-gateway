@@ -233,7 +233,9 @@ paths:
       tags: [Compte]
       operationId: getStudentAccount
       summary: Lire le solde du compte
-      description: Solde créditeur (positif) ou débiteur (négatif) et découvert autorisé.
+      description: |
+        Solde créditeur (positif) ou débiteur (négatif) et découvert autorisé.
+        Accessible au rôle `SERVICE` : la caisse (RMS) lit le solde avant une vente.
       responses:
         '200':
           description: Le compte.
@@ -306,6 +308,10 @@ paths:
       description: |
         Appelé par RMS **avant** de valider une vente payée sur le compte.
         Refusé (`422`, type `insufficient-balance`) si le débit dépasse le découvert autorisé.
+        Sans réponse, RMS rejoue l'appel avec la même `Idempotency-Key` ; s'il renonce à la
+        vente, il appelle `POST .../account/debits/cancellation`.
+        Refusé (`409`, type `debit-cancelled`) si le débit de ce `saleId` a été annulé, même
+        en rejouant la clé d'un débit qui avait réussi.
         Rôle : `SERVICE` (rms) uniquement.
       security:
         - serviceToken: []
@@ -351,6 +357,65 @@ paths:
                 detail: Le solde disponible est de 0,20 €, la vente coûte 0,50 €.
                 requestId: b2e4c6a8-1f0d-4c55-8a7e-3c9d2e1f0a77
 
+  /v1/associations/{association}/students/{studentId}/account/debits/cancellation:
+    parameters:
+      - $ref: './common/schemas.yaml#/components/parameters/Association'
+      - $ref: './common/schemas.yaml#/components/parameters/StudentId'
+    post:
+      tags: [Compte]
+      operationId: cancelStudentAccountDebit
+      summary: Annuler un débit resté sans réponse
+      description: |
+        Appelé par RMS quand un débit est resté sans réponse et que la vente est refusée.
+        Le débit est retrouvé par son `saleId` :
+        - débit trouvé → STUD recrédite le compte par une transaction `CREDIT` (`REVERSED`) ;
+        - aucun débit → le solde ne change pas (`NOT_DEBITED`).
+
+        Dans les deux cas, STUD retient l'annulation : un débit de ce `saleId` arrivé en
+        retard est refusé (`409`). Rejouer l'appel renvoie la même réponse et ne recrédite
+        jamais deux fois ; le `saleId` suffit, sans `Idempotency-Key`.
+
+        À ne pas utiliser pour une vente `COMPLETED` : RMS publie alors `sale.cancelled`.
+        Rôle : `SERVICE` (rms) uniquement.
+      security:
+        - serviceToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/DebitCancellationRequest' }
+            example: { saleId: 9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d }
+      responses:
+        '200':
+          description: Annulation prise en compte, que le débit ait eu lieu ou non.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DebitCancellation' }
+              examples:
+                debitAnnule:
+                  summary: Le débit avait eu lieu, le compte est recrédité
+                  value:
+                    saleId: 9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d
+                    outcome: REVERSED
+                    transaction:
+                      transactionId: 7f8a9b0c-1d2e-4f3a-8b4c-5d6e7f8a9b0c
+                      kind: CREDIT
+                      amountCents: 50
+                      affectsBalance: true
+                      balanceAfterCents: 300
+                      label: Annulation - Café
+                      saleId: 9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d
+                      occurredAt: '2026-11-10T10:42:20Z'
+                aucunDebit:
+                  summary: Le débit n'avait jamais eu lieu
+                  value:
+                    saleId: 9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d
+                    outcome: NOT_DEBITED
+                    transaction: null
+        '401': { $ref: './common/schemas.yaml#/components/responses/Unauthorized' }
+        '403': { $ref: './common/schemas.yaml#/components/responses/Forbidden' }
+        '404': { $ref: './common/schemas.yaml#/components/responses/NotFound' }
+
   /v1/associations/{association}/students/{studentId}/account/top-ups:
     parameters:
       - $ref: './common/schemas.yaml#/components/parameters/Association'
@@ -379,7 +444,10 @@ paths:
                 returnUrl:
                   type: string
                   format: uri
-                  description: Page du front STUD où revenir après le paiement.
+                  description: |
+                    Page du front STUD ou RMS où revenir après le paiement. Son origine doit
+                    figurer dans la liste autorisée par STUD, sinon `422`. Le retour sur cette
+                    page ne prouve pas le paiement.
             example: { amountCents: 1000, returnUrl: https://cnamus.studrp.example/compte }
       responses:
         '201':
@@ -700,6 +768,9 @@ paths:
         Reçoit `association.*`, `event.*`, `sale.recorded`, `sale.cancelled`, `payment.*`.
         - `sale.recorded` : ajoute l'achat à l'historique (le débit ACCOUNT existe déjà, on le relie).
         - `sale.cancelled` d'une vente ACCOUNT : recrédite le compte.
+        - `sale.cancelled` reçu avant `sale.recorded` : si le débit de ce `saleId` existe, STUD
+          recrédite tout de suite ; à l'arrivée de `sale.recorded`, il ajoute l'achat comme
+          annulé, sans recréditer une seconde fois.
         - `payment.succeeded` : crédite un rechargement ou valide une adhésion.
       security: []
       parameters:
@@ -850,6 +921,29 @@ components:
         label: { type: string }
         saleId: { $ref: './common/schemas.yaml#/components/schemas/Uuid' }
         eventId: { type: [string, 'null'], format: uuid }
+    DebitCancellationRequest:
+      type: object
+      required: [saleId]
+      properties:
+        saleId:
+          description: Le `saleId` envoyé dans le débit à annuler.
+          $ref: './common/schemas.yaml#/components/schemas/Uuid'
+    DebitCancellation:
+      type: object
+      required: [saleId, outcome, transaction]
+      properties:
+        saleId: { $ref: './common/schemas.yaml#/components/schemas/Uuid' }
+        outcome:
+          type: string
+          description: |
+            - `REVERSED` : le débit avait eu lieu, le compte est recrédité.
+            - `NOT_DEBITED` : aucun débit pour cette vente, solde inchangé.
+          enum: [REVERSED, NOT_DEBITED]
+        transaction:
+          description: Transaction `CREDIT` créée, ou `null` si aucun débit n'avait eu lieu.
+          oneOf:
+            - $ref: '#/components/schemas/AccountTransaction'
+            - type: 'null'
     CheckoutStarted:
       type: object
       required: [paymentId, checkoutUrl, status]
