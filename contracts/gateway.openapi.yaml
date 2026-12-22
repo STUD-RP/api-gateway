@@ -14,17 +14,42 @@ info:
     | `/api/rms/...` | ASSO RMS |
     | `/api/admin/...` | STUD'RP ADMIN |
     | `/api/money/...` | STUD'RP MONEY |
+    | `/auth/...` | Keycloak (relais, voir **Authentification**) |
 
     La gateway retire `/api/{service}` et transmet le reste. Exemple :
     `GET /api/back/v1/associations/cnamus/catalog/items` → `GET {BACK_URL}/v1/associations/cnamus/catalog/items`.
+
+    ## Authentification
+    L'identité est gérée par **Keycloak** (realm `studrp`, dépôt `STUD-RP/keycloak-auth`).
+    La gateway ne voit aucun mot de passe et ne signe aucun jeton : elle **vérifie** les jetons.
+
+    - **Fronts** : connexion sur la page Keycloak (Authorization Code + PKCE), puis
+      `Authorization: Bearer <jeton>` sur chaque appel.
+    - **Services** : jeton `client_credentials` de leur client `{service}-service`, rôle `SERVICE`.
+    - **Contrôles de la gateway** : signature RS256 (clés JWKS du realm), `iss`, `aud` contenant
+      `gateway`, `exp`.
+
+    `/auth/*` est relayé à Keycloak, sauf `/auth/admin/*` et `/auth/realms/master/*`, qui
+    répondent `404`. Les routes de connexion (`/auth/realms/studrp/login-actions/*` et
+    `/auth/realms/studrp/protocol/openid-connect/token`) sont limitées à 10 requêtes par
+    minute et par adresse IP.
+
+    ### Contrôle d'association
+    Le jeton porte les rôles de la personne par association :
+    `"associations": {"cnamus": ["BUREAU", "STUDENT"]}`. Le slug de l'URL doit être une clé de
+    cet objet, sinon la gateway répond `403`. Exceptions :
+
+    - `STUDRP_ADMIN` et `SERVICE` accèdent à toutes les associations ;
+    - une opération marquée `x-studrp-allow-non-member: true` dans son contrat accepte un
+      utilisateur connecté qui n'est pas membre ; `X-User-Roles` est alors vide.
 
     ## Ce que la gateway ajoute à chaque requête transmise
     | En-tête | Contenu |
     |---|---|
     | `X-Request-Id` | Identifiant de corrélation (créé s'il manque) |
-    | `X-User-Id` | `sub` du JWT, ou nom du service appelant |
-    | `X-User-Role` | `STUDENT`, `BUREAU`, `STUDRP_ADMIN` ou `SERVICE` |
-    | `X-Association` | Association du jeton |
+    | `X-User-Id` | `sub` du jeton, ou nom du service appelant (`azp` sans `-service` : `rms-service` → `rms`) |
+    | `X-User-Roles` | Rôles dans l'association de l'URL, séparés par des virgules (`BUREAU,STUDENT`), ou `STUDRP_ADMIN`, ou `SERVICE` |
+    | `X-Association` | Association de l'URL (absent si l'URL n'en contient pas) |
     | `X-Gateway-Secret` | Secret partagé : prouve au service que la requête vient de la gateway |
 
     Les en-têtes `X-User-*`, `X-Association` et `X-Gateway-Secret` envoyés par un client sont supprimés.
@@ -50,42 +75,14 @@ tags:
   - name: Catalogue d'événements
     description: Un webhook par type d'événement, tel que reçu par les abonnés.
 paths:
-  /api/auth/login:
-    post:
-      tags: [Authentification]
-      operationId: login
-      summary: Se connecter
-      description: |
-        La gateway délègue la vérification du mot de passe à STUD (`realm=student`) ou à
-        ADMIN (`realm=staff`) puis signe un JWT valable 1 h. Limité à 10 tentatives par
-        minute et par adresse IP.
-      security: []
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: { $ref: '#/components/schemas/LoginRequest' }
-            example: { association: cnamus, email: lea.martin@cnam.example, password: un-mot-de-passe-solide, realm: student }
-      responses:
-        '200':
-          description: Connexion réussie.
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/TokenResponse' }
-              example:
-                accessToken: eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIzZjFjMmE4ZSJ9.signature
-                tokenType: Bearer
-                expiresIn: 3600
-                user: { userId: 3f1c2a8e-7b6d-4e15-9c4a-1d2e3f4a5b6c, role: STUDENT, association: cnamus, name: Léa Martin }
-        '401': { $ref: './common/schemas.yaml#/components/responses/Unauthorized' }
-        '422': { $ref: './common/schemas.yaml#/components/responses/Unprocessable' }
-
   /api/auth/me:
     get:
       tags: [Authentification]
       operationId: getCurrentUser
       summary: Qui suis-je ?
-      description: Renvoie l'identité portée par le jeton. Utile aux fronts au chargement.
+      description: |
+        Renvoie l'identité portée par le jeton, sans appeler Keycloak. Utile aux fronts au
+        chargement. Un changement de rôle n'apparaît qu'au jeton suivant (1 h au plus).
       security:
         - bearerAuth: []
       responses:
@@ -94,7 +91,12 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/CurrentUser' }
-              example: { userId: 3f1c2a8e-7b6d-4e15-9c4a-1d2e3f4a5b6c, role: STUDENT, association: cnamus, name: Léa Martin }
+              example:
+                userId: 7c9e6679-7425-40de-944b-e07fc1f90ae7
+                name: Léa Martin
+                email: lea.martin@cnam.example
+                associations: { cnamus: [BUREAU, STUDENT], adecaweb: [STUDENT] }
+                roles: [MFA_REQUIRED]
         '401': { $ref: './common/schemas.yaml#/components/responses/Unauthorized' }
 
   /api/events:
@@ -103,12 +105,12 @@ paths:
       operationId: publishEvent
       summary: Publier un événement
       description: |
-        Réservé aux services (`X-Api-Key`). La gateway vérifie que `source` correspond au
-        service de la clé et que ce service a le droit d'émettre ce `type`
-        (`subscriptions.yaml`), enregistre l'événement puis répond `202` avant de le livrer.
+        Réservé aux services (jeton `serviceToken`). La gateway vérifie que `source` correspond
+        au client du jeton (`azp`, déclaré par `clientId` dans `subscriptions.yaml`) et que ce
+        service a le droit d'émettre ce `type`, enregistre l'événement puis répond `202` avant de le livrer.
         Republier le même `id` ne crée pas de doublon (`200`, `duplicate: true`).
       security:
-        - serviceApiKey: []
+        - serviceToken: []
       requestBody:
         required: true
         content:
@@ -161,7 +163,7 @@ paths:
         Rôles `STUDRP_ADMIN`, `SERVICE`.
       security:
         - bearerAuth: []
-        - serviceApiKey: []
+        - serviceToken: []
       parameters:
         - name: association
           in: query
@@ -231,7 +233,7 @@ paths:
       description: L'événement tel que publié et l'état de ses livraisons.
       security:
         - bearerAuth: []
-        - serviceApiKey: []
+        - serviceToken: []
       responses:
         '200':
           description: L'événement.
@@ -265,7 +267,7 @@ paths:
         10 s, 1 min, 5 min, 30 min, 2 h, puis `FAILED`.
       security:
         - bearerAuth: []
-        - serviceApiKey: []
+        - serviceToken: []
       responses:
         '200':
           description: Livraisons.
@@ -1119,7 +1121,7 @@ webhooks:
 components:
   securitySchemes:
     bearerAuth: { $ref: './common/schemas.yaml#/components/securitySchemes/bearerAuth' }
-    serviceApiKey: { $ref: './common/schemas.yaml#/components/securitySchemes/serviceApiKey' }
+    serviceToken: { $ref: './common/schemas.yaml#/components/securitySchemes/serviceToken' }
   parameters:
     LoggedEventId:
       name: eventId
@@ -1128,33 +1130,33 @@ components:
       description: Identifiant de l'événement STUD'RP (champ `id` de l'enveloppe).
       schema: { $ref: './common/schemas.yaml#/components/schemas/Uuid' }
   schemas:
-    LoginRequest:
-      type: object
-      required: [association, email, password, realm]
-      properties:
-        association: { $ref: './common/schemas.yaml#/components/schemas/AssociationSlug' }
-        email: { type: string, format: email }
-        password: { type: string, writeOnly: true }
-        realm:
-          type: string
-          description: '`student` (vérifié par STUD) ou `staff` (bureau et STUD''RP, vérifié par ADMIN).'
-          enum: [student, staff]
     CurrentUser:
       type: object
-      required: [userId, role, association, name]
+      required: [userId, name, email, associations, roles]
       properties:
-        userId: { $ref: './common/schemas.yaml#/components/schemas/Uuid' }
-        role: { $ref: './common/schemas.yaml#/components/schemas/UserRole' }
-        association: { $ref: './common/schemas.yaml#/components/schemas/AssociationSlug' }
+        userId:
+          $ref: './common/schemas.yaml#/components/schemas/Uuid'
+          description: '`sub` du compte Keycloak. Ce n''est pas le `studentId` de STUD (voir `Student.userId`).'
         name: { type: string }
-    TokenResponse:
-      type: object
-      required: [accessToken, tokenType, expiresIn, user]
-      properties:
-        accessToken: { type: string }
-        tokenType: { type: string, const: Bearer }
-        expiresIn: { type: integer, description: Durée de validité en secondes. }
-        user: { $ref: '#/components/schemas/CurrentUser' }
+        email: { type: string, format: email }
+        associations:
+          type: object
+          description: |
+            Rôles de la personne dans chacune de ses associations ; la clé est le slug.
+            Objet vide pour un compte sans association.
+          propertyNames: { $ref: './common/schemas.yaml#/components/schemas/AssociationSlug' }
+          additionalProperties:
+            type: array
+            minItems: 1
+            uniqueItems: true
+            items: { $ref: './common/schemas.yaml#/components/schemas/UserRole' }
+        roles:
+          type: array
+          description: |
+            Rôles globaux (`STUDRP_ADMIN`, `MFA_REQUIRED`). Les rôles techniques de Keycloak
+            (`offline_access`, `default-roles-studrp`…) sont retirés par la gateway.
+          uniqueItems: true
+          items: { $ref: './common/schemas.yaml#/components/schemas/UserRole' }
     PublishAck:
       type: object
       required: [eventId, duplicate, subscribers]
