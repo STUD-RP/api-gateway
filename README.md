@@ -87,6 +87,25 @@ Guides d'intégration :
 Une opération marquée `x-studrp-allow-non-member: true` accepte un utilisateur connecté qui
 n'est pas membre de l'association ; partout ailleurs, la gateway répond `403`.
 
+### Appels entre services
+Un service appelle un autre service **avec son propre jeton de service**, jamais en relayant
+le jeton d'un utilisateur. Le service appelé contrôle le rôle `SERVICE` et le nom de
+l'appelant (`X-User-Id`). L'utilisateur d'origine (par exemple le caissier) reste tracé chez
+l'appelant (`Sale.cashierId` dans RMS), qui transmet l'identifiant de l'objet (`saleId`).
+`X-Request-Id` relie les deux appels. Tout échange absent de ce tableau passe par les événements.
+
+| Appelant | Appelé | Routes (sous `/v1/associations/{association}` sauf mention) |
+|---|---|---|
+| RMS | BACK | `GET /catalog/items`, `GET /catalog/items/{itemId}`, `GET /events`, `GET /events/{eventId}` |
+| RMS | STUD | `GET /students`, `GET /students/{studentId}`, `GET /students/{studentId}/account`, `POST /students/{studentId}/account/debits`, `POST /students/{studentId}/account/debits/cancellation` |
+| RMS | MONEY | `POST /payments`, `GET /payments/{paymentId}`, `POST /payments/{paymentId}/refunds` |
+| STUD | MONEY | `POST /payments` (cotisation, rechargement) |
+| MONEY | ADMIN | `GET /v1/internal/associations/{association}/bank-settings` (MONEY seulement) |
+| Tous | ADMIN | `GET /v1/associations/{association}` (fiche et paramètres) |
+
+BACK n'appelle pas STUD : les écrans du bureau appellent STUD depuis le front avec le jeton
+de l'utilisateur (`BUREAU`), et BACK reçoit `student.*` et `membership.paid`.
+
 ## Portail de documentation
 
 La gateway sert tous les contrats assemblés (`dist/`) sur `/docs` avec Scalar

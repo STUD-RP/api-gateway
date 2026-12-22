@@ -7,7 +7,8 @@ info:
     **Service maître** du catalogue (références et prix), des événements (soirées, pauses),
     du stock, des achats fournisseurs et de la comptabilité.
 
-    - Consommé par : RMS (catalogue, événements), ADMIN (récapitulatif des écritures).
+    - Consommé par : RMS (catalogue, événements), avec son jeton de service.
+      ADMIN n'appelle pas BACK : son récapitulatif est construit à partir des `accounting.entry.created`.
     - Événements émis : `catalog.item.*`, `event.*`, `accounting.entry.created`.
     - Événements reçus : `association.*`, `student.*`, `membership.paid`, `sale.*`, `payment.succeeded`, `payment.refunded`, `ticket.updated`.
 
@@ -71,6 +72,9 @@ paths:
       description: |
         Utilisé par la caisse pour trouver une référence et ses deux prix (standard et adhérent).
         Rôles `BUREAU`, `SERVICE`.
+      security:
+        - bearerAuth: []
+        - serviceToken: []
       parameters:
         - name: search
           in: query
@@ -149,6 +153,9 @@ paths:
       operationId: getCatalogItem
       summary: Lire une référence
       description: Prix, TVA et quantité en stock. Accessible au rôle `SERVICE` (RMS).
+      security:
+        - bearerAuth: []
+        - serviceToken: []
       responses:
         '200':
           description: La référence.
@@ -210,6 +217,9 @@ paths:
       description: |
         La caisse demande `status=OPEN` pour rattacher ses ventes à l'événement en cours.
         Accessible au rôle `SERVICE` (RMS).
+      security:
+        - bearerAuth: []
+        - serviceToken: []
       parameters:
         - name: status
           in: query
@@ -277,6 +287,9 @@ paths:
       operationId: getAssoEvent
       summary: Lire un événement
       description: Détail d'un événement. Accessible au rôle `SERVICE` (RMS).
+      security:
+        - bearerAuth: []
+        - serviceToken: []
       responses:
         '200':
           description: L'événement.
@@ -731,6 +744,7 @@ paths:
 components:
   securitySchemes:
     bearerAuth: { $ref: './common/schemas.yaml#/components/securitySchemes/bearerAuth' }
+    serviceToken: { $ref: './common/schemas.yaml#/components/securitySchemes/serviceToken' }
   parameters:
     ItemId:
       name: itemId
