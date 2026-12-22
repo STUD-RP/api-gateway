@@ -21,20 +21,33 @@ paths: {}
 components:
   securitySchemes:
     bearerAuth:
-      type: http
-      scheme: bearer
-      bearerFormat: JWT
+      type: openIdConnect
+      openIdConnectUrl: https://api.studrp.example/auth/realms/studrp/.well-known/openid-configuration
       description: |
-        Jeton utilisateur émis par la gateway (`POST /api/auth/login`), valable 1 h.
+        Jeton d'accès émis par **Keycloak** (realm `studrp`, dépôt `STUD-RP/keycloak-auth`),
+        signé en RS256, `aud: gateway`, valable 1 h. Envoyé dans `Authorization: Bearer <jeton>`.
+        Les fronts l'obtiennent par le flux Authorization Code + PKCE.
+        En développement : `http://localhost:8081/auth/realms/studrp/.well-known/openid-configuration`.
+
         Les services ne vérifient pas ce jeton : la gateway le fait et transmet
-        l'identité dans les en-têtes `X-User-Id`, `X-User-Role` et `X-Association`.
+        l'identité dans les en-têtes `X-User-Id`, `X-User-Roles` et `X-Association`.
+    serviceToken:
+      type: oauth2
+      description: |
+        Jeton Keycloak d'un **service** (rôle `SERVICE`), obtenu en `client_credentials` avec
+        le client confidentiel du service (`stud-service`, `back-service`, `rms-service`,
+        `admin-service`, `money-service`). Envoyé dans `Authorization: Bearer <jeton>`.
+        Obligatoire pour les routes `/v1/internal/*` et pour publier un événement.
+      flows:
+        clientCredentials:
+          tokenUrl: https://api.studrp.example/auth/realms/studrp/protocol/openid-connect/token
+          scopes: {}
     serviceApiKey:
       type: apiKey
       in: header
       name: X-Api-Key
       description: |
-        Clé d'un service appelant (RMS, STUD…), délivrée par l'équipe 6.
-        Obligatoire pour les routes `/v1/internal/*` et pour publier un événement.
+        **Déprécié**, remplacé par `serviceToken`.
 
   parameters:
     Association:
@@ -135,7 +148,7 @@ components:
             detail: Le paramètre pageSize doit être un entier entre 1 et 100.
             requestId: b2e4c6a8-1f0d-4c55-8a7e-3c9d2e1f0a77
     Unauthorized:
-      description: Jeton ou clé de service absent, invalide ou expiré.
+      description: Jeton absent, invalide ou expiré.
       content:
         application/problem+json:
           schema:
@@ -293,12 +306,20 @@ components:
     UserRole:
       type: string
       description: |
-        Rôle porté par le JWT et transmis par la gateway dans `X-User-Role`.
+        Rôle porté par le jeton Keycloak et transmis par la gateway dans `X-User-Roles`.
+        Une personne peut avoir **plusieurs rôles dans une même association**, sans ordre de
+        priorité. La liste est ouverte : un service ignore un rôle qu'il ne connaît pas.
+
+        Rôles d'association :
         - `STUDENT` : étudiant, alumni ou membre de l'école ; ne voit que ses propres données.
         - `BUREAU` : membre du bureau de l'association ; gère son association.
+
+        Rôles globaux :
         - `STUDRP_ADMIN` : équipe STUD'RP ; toutes les associations.
-        - `SERVICE` : appel d'un service avec sa clé `X-Api-Key`.
-      enum: [STUDENT, BUREAU, STUDRP_ADMIN, SERVICE]
+        - `SERVICE` : appel d'un service avec son propre jeton (`serviceToken`).
+        - `MFA_REQUIRED` : rôle technique, impose l'OTP à la connexion ; ne donne aucun droit.
+      pattern: '^[A-Z][A-Z0-9_]*$'
+      examples: [STUDENT, BUREAU, STUDRP_ADMIN, SERVICE]
     MemberType:
       type: string
       description: Type d'adhérent (les profs et membres de l'école peuvent adhérer).
