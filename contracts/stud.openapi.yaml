@@ -6,7 +6,9 @@ info:
   description: |
     **Service maître** des étudiants, adhésions, soldes de compte et profils alumni.
 
-    - Consommé par : RMS (recherche, débit du compte), BACK (liste, statistiques alumni).
+    - Consommé par : RMS (recherche, solde, débit du compte), avec son jeton de service.
+      Les écrans du bureau (front BACK) appellent STUD avec le jeton de l'utilisateur (`BUREAU`) ;
+      le serveur BACK n'appelle pas STUD, il reçoit `student.*` et `membership.paid`.
     - Événements émis : `student.created`, `student.updated`, `student.anonymized`, `membership.paid`.
     - Événements reçus : `association.*`, `event.*`, `sale.recorded`, `sale.cancelled`, `payment.*`.
 
@@ -68,6 +70,9 @@ paths:
         pour retrouver un acheteur et par BACK pour la liste des adhésions.
         Rôles : `BUREAU`, `SERVICE`. Un `STUDENT` ne reçoit que sa propre fiche (c'est ainsi
         que le front trouve son `studentId`).
+      security:
+        - bearerAuth: []
+        - serviceToken: []
       parameters:
         - name: search
           in: query
@@ -168,6 +173,9 @@ paths:
       operationId: getStudent
       summary: Lire une fiche étudiant
       description: 'Rôles : `BUREAU`, `SERVICE`, ou `STUDENT` pour sa propre fiche.'
+      security:
+        - bearerAuth: []
+        - serviceToken: []
       responses:
         '200':
           description: La fiche.
@@ -236,6 +244,9 @@ paths:
       description: |
         Solde créditeur (positif) ou débiteur (négatif) et découvert autorisé.
         Accessible au rôle `SERVICE` : la caisse (RMS) lit le solde avant une vente.
+      security:
+        - bearerAuth: []
+        - serviceToken: []
       responses:
         '200':
           description: Le compte.
@@ -652,7 +663,7 @@ paths:
       description: |
         Agrégats sur les premières embauches. **Anonymat** : un groupe de moins de
         5 personnes n'est jamais détaillé (`masked: true`, valeurs nulles).
-        Rôles : `BUREAU`, `SERVICE` (back).
+        Rôle : `BUREAU`.
       parameters:
         - name: graduationYear
           in: query
