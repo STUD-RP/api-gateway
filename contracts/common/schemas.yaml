@@ -42,12 +42,6 @@ components:
         clientCredentials:
           tokenUrl: https://api.studrp.example/auth/realms/studrp/protocol/openid-connect/token
           scopes: {}
-    serviceApiKey:
-      type: apiKey
-      in: header
-      name: X-Api-Key
-      description: |
-        **Déprécié**, remplacé par `serviceToken`.
 
   parameters:
     Association:

@@ -26,7 +26,7 @@ servers:
   - url: http://localhost:3005
     description: Développement local
 security:
-  - serviceApiKey: []
+  - serviceToken: []
 tags:
   - name: Paiements
     description: Création, suivi et remboursement des paiements.
@@ -60,7 +60,7 @@ paths:
       summary: Lister les paiements
       description: Pour les rapprochements et la démo. Rôles `SERVICE`, `BUREAU`, `STUDRP_ADMIN`.
       security:
-        - serviceApiKey: []
+        - serviceToken: []
         - bearerAuth: []
       parameters:
         - name: status
@@ -291,7 +291,7 @@ paths:
 components:
   securitySchemes:
     bearerAuth: { $ref: './common/schemas.yaml#/components/securitySchemes/bearerAuth' }
-    serviceApiKey: { $ref: './common/schemas.yaml#/components/securitySchemes/serviceApiKey' }
+    serviceToken: { $ref: './common/schemas.yaml#/components/securitySchemes/serviceToken' }
   parameters:
     PaymentId:
       name: paymentId
