@@ -6,9 +6,15 @@ info:
   description: |
     **Service maître** des étudiants, adhésions, soldes de compte et profils alumni.
 
-    - Consommé par : RMS (recherche, débit du compte), BACK (liste, statistiques alumni), gateway (connexion).
+    - Consommé par : RMS (recherche, débit du compte), BACK (liste, statistiques alumni).
     - Événements émis : `student.created`, `student.updated`, `student.anonymized`, `membership.paid`.
     - Événements reçus : `association.*`, `event.*`, `sale.recorded`, `sale.cancelled`, `payment.*`.
+
+    **Comptes de connexion** : ils sont dans Keycloak (dépôt `STUD-RP/keycloak-auth`). STUD les crée,
+    gère les groupes `/associations/{slug}/student` et ne stocke **aucun mot de passe**.
+    `Student.userId` relie une fiche à son compte : une route ouverte au rôle `STUDENT` « pour
+    sa propre fiche » compare `Student.userId` à `X-User-Id`. Une personne a un seul compte
+    Keycloak, et une fiche par association.
 
     Le solde du compte d'un étudiant doit toujours égaler le solde de son sous-compte 411 dans BACK.
   contact:
@@ -31,8 +37,6 @@ tags:
     description: Profils des anciens et statistiques anonymisées.
   - name: RGPD
     description: Export et effacement des données personnelles.
-  - name: Interne
-    description: Routes réservées aux services (clé X-Api-Key).
   - name: Webhooks
     description: Réception des événements poussés par la gateway.
   - name: Santé
@@ -62,7 +66,8 @@ paths:
       description: |
         Recherche par nom, prénom, email ou numéro d'adhérent. Utilisé par la caisse (RMS)
         pour retrouver un acheteur et par BACK pour la liste des adhésions.
-        Rôles : `BUREAU`, `SERVICE`.
+        Rôles : `BUREAU`, `SERVICE`. Un `STUDENT` ne reçoit que sa propre fiche (c'est ainsi
+        que le front trouve son `studentId`).
       parameters:
         - name: search
           in: query
@@ -103,7 +108,14 @@ paths:
       summary: Créer un contact
       description: |
         Crée la fiche d'un contact (étudiant, membre de l'école ou alumni). Il n'est pas
-        encore adhérent. Émet `student.created`. Rôles : `BUREAU`, ou inscription libre via le front STUD.
+        encore adhérent. Émet `student.created`. Rôle : `BUREAU`.
+
+        STUD crée aussi le compte Keycloak, l'ajoute au groupe `student` de l'association et lui
+        envoie une invitation par e-mail (vérifier l'adresse, choisir un mot de passe). Si un
+        compte existe déjà avec cet e-mail, il est réutilisé, sans nouvelle invitation.
+
+        Une personne qui s'inscrit seule crée son compte sur la page Keycloak, puis appelle
+        `POST /v1/associations/{association}/memberships`.
       requestBody:
         required: true
         content:
@@ -116,7 +128,6 @@ paths:
               phone: '+33612345678'
               memberType: STUDENT
               promotion: '2027'
-              password: un-mot-de-passe-solide
               consents:
                 - purpose: DIRECTORY
                 - purpose: ALUMNI_STATISTICS
@@ -130,6 +141,7 @@ paths:
               schema: { $ref: '#/components/schemas/Student' }
               example:
                 studentId: 3f1c2a8e-7b6d-4e15-9c4a-1d2e3f4a5b6c
+                userId: 7c9e6679-7425-40de-944b-e07fc1f90ae7
                 memberNumber: CNAMUS-2027-0042
                 firstName: Léa
                 lastName: Martin
@@ -296,7 +308,7 @@ paths:
         Refusé (`422`, type `insufficient-balance`) si le débit dépasse le découvert autorisé.
         Rôle : `SERVICE` (rms) uniquement.
       security:
-        - serviceApiKey: []
+        - serviceToken: []
       parameters:
         - $ref: './common/schemas.yaml#/components/parameters/IdempotencyKey'
       requestBody:
@@ -442,6 +454,57 @@ paths:
                 status: PENDING
         '401': { $ref: './common/schemas.yaml#/components/responses/Unauthorized' }
         '409': { $ref: './common/schemas.yaml#/components/responses/Conflict' }
+
+  /v1/associations/{association}/memberships:
+    parameters:
+      - $ref: './common/schemas.yaml#/components/parameters/Association'
+    post:
+      tags: [Adhésions]
+      operationId: joinAssociation
+      summary: Adhérer à une association (compte sans fiche)
+      description: |
+        Pour une personne connectée qui n'est **pas encore membre** de l'association, par exemple
+        après avoir créé son compte sur la page Keycloak. STUD lit le nom et l'e-mail dans Keycloak
+        à partir de `X-User-Id`, crée la fiche (émet `student.created`), puis l'adhésion et son
+        paiement en ligne, comme `startMembership`.
+
+        À réception de `payment.succeeded`, STUD ajoute le compte au groupe `student`. Le rôle
+        `STUDENT` apparaît au jeton suivant : le front rafraîchit son jeton au retour du paiement.
+
+        Tant que le paiement n'a pas abouti, l'appel peut être refait : la fiche déjà liée à ce
+        `userId` est réutilisée. `409` si la personne est déjà membre, ou si une fiche liée à un
+        autre compte porte le même e-mail.
+      x-studrp-allow-non-member: true
+      parameters:
+        - $ref: './common/schemas.yaml#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/JoinRequest' }
+            example:
+              season: 2026-2027
+              returnUrl: https://cnamus.studrp.example/adhesion
+              memberType: STUDENT
+              promotion: '2027'
+              consents:
+                - purpose: DIRECTORY
+      responses:
+        '201':
+          description: Fiche créée, adhésion en attente de paiement. Rediriger vers checkoutUrl.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/JoinStarted' }
+              example:
+                studentId: 3f1c2a8e-7b6d-4e15-9c4a-1d2e3f4a5b6c
+                paymentId: 6f7a8b9c-0d1e-4f2a-9b3c-4d5e6f7a8b9c
+                membershipId: 5e6f7a8b-9c0d-4e1f-8a2b-3c4d5e6f7a8b
+                checkoutUrl: https://checkout.sumup.example/pay/def456
+                status: PENDING
+        '401': { $ref: './common/schemas.yaml#/components/responses/Unauthorized' }
+        '404': { $ref: './common/schemas.yaml#/components/responses/NotFound' }
+        '409': { $ref: './common/schemas.yaml#/components/responses/Conflict' }
+        '422': { $ref: './common/schemas.yaml#/components/responses/Unprocessable' }
 
   /v1/associations/{association}/students/{studentId}/alumni-profile:
     parameters:
@@ -608,6 +671,12 @@ paths:
         Remplace nom, email, téléphone et photo par des valeurs anonymes. L'identifiant
         et les transactions restent (obligation comptable). Émet `student.anonymized`.
         Refusé si le solde est débiteur.
+
+        STUD supprime d'abord le compte Keycloak, ce qui ferme les sessions, puis anonymise la
+        fiche : en cas d'échec, on peut réessayer. Si le même `userId` a une fiche dans une
+        **autre association**, le compte est conservé et seulement retiré du groupe `student` de
+        celle-ci. STUD ne voit pas les groupes `bureau` : un membre du bureau doit d'abord en
+        être retiré.
       responses:
         '202':
           description: Anonymisation effectuée, propagation aux autres services en cours.
@@ -621,31 +690,6 @@ paths:
               example: { studentId: 3f1c2a8e-7b6d-4e15-9c4a-1d2e3f4a5b6c, anonymizedAt: '2026-11-10T11:05:00Z' }
         '401': { $ref: './common/schemas.yaml#/components/responses/Unauthorized' }
         '422': { $ref: './common/schemas.yaml#/components/responses/Unprocessable' }
-
-  /v1/internal/auth/verify:
-    post:
-      tags: [Interne]
-      operationId: verifyStudentCredentials
-      summary: Vérifier un mot de passe étudiant
-      description: |
-        Appelé uniquement par la gateway lors de `POST /api/auth/login` avec `realm=student`.
-        STUD ne délivre aucun jeton : il confirme l'identité, la gateway signe le JWT.
-      security:
-        - serviceApiKey: []
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: { $ref: '#/components/schemas/CredentialsCheck' }
-            example: { association: cnamus, email: lea.martin@cnam.example, password: un-mot-de-passe-solide }
-      responses:
-        '200':
-          description: Identité confirmée.
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/VerifiedIdentity' }
-              example: { userId: 3f1c2a8e-7b6d-4e15-9c4a-1d2e3f4a5b6c, role: STUDENT, name: Léa Martin }
-        '401': { $ref: './common/schemas.yaml#/components/responses/Unauthorized' }
 
   /v1/webhooks/events:
     post:
@@ -670,7 +714,7 @@ paths:
 components:
   securitySchemes:
     bearerAuth: { $ref: './common/schemas.yaml#/components/securitySchemes/bearerAuth' }
-    serviceApiKey: { $ref: './common/schemas.yaml#/components/securitySchemes/serviceApiKey' }
+    serviceToken: { $ref: './common/schemas.yaml#/components/securitySchemes/serviceToken' }
   schemas:
     Consent:
       type: object
@@ -696,6 +740,9 @@ components:
       required: [studentId, memberNumber, firstName, lastName, email, memberType, membership, balanceCents]
       properties:
         studentId: { $ref: './common/schemas.yaml#/components/schemas/Uuid' }
+        userId:
+          $ref: './common/schemas.yaml#/components/schemas/Uuid'
+          description: '`sub` du compte Keycloak. Absent si la fiche n''a pas de compte (anonymisée, par exemple).'
         memberNumber:
           type: string
           description: Identifiant lisible, unique dans l'association.
@@ -724,11 +771,6 @@ components:
         photoUrl: { type: string, format: uri }
         memberType: { $ref: './common/schemas.yaml#/components/schemas/MemberType' }
         promotion: { type: string }
-        password:
-          type: string
-          minLength: 10
-          writeOnly: true
-          description: Stocké haché par STUD (bcrypt ou argon2), jamais renvoyé.
         consents:
           type: array
           items: { $ref: '#/components/schemas/Consent' }
@@ -816,6 +858,26 @@ components:
         membershipId: { $ref: './common/schemas.yaml#/components/schemas/Uuid' }
         checkoutUrl: { type: string, format: uri }
         status: { $ref: './common/schemas.yaml#/components/schemas/PaymentStatus' }
+    JoinRequest:
+      type: object
+      description: Le nom et l'e-mail ne sont pas demandés, ils viennent du compte Keycloak.
+      required: [season, returnUrl, memberType]
+      properties:
+        season: { type: string, pattern: '^\d{4}-\d{4}$', example: 2026-2027 }
+        returnUrl: { type: string, format: uri }
+        memberType: { $ref: './common/schemas.yaml#/components/schemas/MemberType' }
+        phone: { type: string }
+        promotion: { type: string }
+        consents:
+          type: array
+          items: { $ref: '#/components/schemas/Consent' }
+    JoinStarted:
+      allOf:
+        - $ref: '#/components/schemas/CheckoutStarted'
+        - type: object
+          required: [studentId]
+          properties:
+            studentId: { $ref: './common/schemas.yaml#/components/schemas/Uuid' }
     Membership:
       type: object
       required: [membershipId, season, status, amountCents]
@@ -871,17 +933,3 @@ components:
               masked: { type: boolean }
               medianAnnualGrossSalaryCents: { type: [integer, 'null'] }
               averageUnemploymentMonths: { type: [number, 'null'] }
-    CredentialsCheck:
-      type: object
-      required: [association, email, password]
-      properties:
-        association: { $ref: './common/schemas.yaml#/components/schemas/AssociationSlug' }
-        email: { type: string, format: email }
-        password: { type: string, writeOnly: true }
-    VerifiedIdentity:
-      type: object
-      required: [userId, role, name]
-      properties:
-        userId: { $ref: './common/schemas.yaml#/components/schemas/Uuid' }
-        role: { $ref: './common/schemas.yaml#/components/schemas/UserRole' }
-        name: { type: string }

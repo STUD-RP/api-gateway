@@ -49,6 +49,11 @@ Nous sommes l'**équipe 6 (Architecture)**. Nous livrons :
 | STUD'RP ADMIN | Associations, banque, commissions, tickets | 3004 | 4014 |
 | STUD'RP MONEY | Paiements SumUp, partage association / plateforme | 3005 | 4015 |
 | **GATEWAY** | Routage, auth, bus d'événements, doc | **8080** | — |
+| **Keycloak** | Identité : comptes, mots de passe, OTP, rôles, jetons (dépôt `STUD-RP/keycloak-auth`), relayé sous `/auth` | 8081 | — |
+
+L'identité vient **uniquement de Keycloak** (realm `studrp`). STUD et ADMIN ne vérifient
+plus de mot de passe : ils créent les comptes par l'Admin API. Guide pour la gateway :
+[keycloak-auth/docs/integration/gateway.md](https://github.com/STUD-RP/keycloak-auth/blob/main/docs/integration/gateway.md).
 
 Chaque service a **sa propre base**. Il n'y a aucune base partagée : les données
 circulent uniquement par l'API et par les événements.
@@ -59,6 +64,7 @@ circulent uniquement par l'API et par les événements.
 .
 ├── CLAUDE.md                 ← ce fichier
 ├── README.md                 ← conventions des contrats (à lire)
+├── .spectral.yaml            ← règles de lint des contrats
 ├── package.json              ← scripts check / lint / bundle / mock
 ├── subscriptions.yaml        ← qui émet / qui reçoit chaque événement (lu par la gateway)
 ├── contracts/
@@ -76,14 +82,14 @@ circulent uniquement par l'API et par les événements.
 
 Les contrats sont **à la racine** de ce dépôt, et non dans `studrp-contracts/` comme
 l'indique l'ancienne passation. Depuis `gateway/`, on a donc `CONTRACTS_DIR=..`.
-Le `README.md` mentionne un `.spectral.yaml`, mais il n'est pas dans le dépôt :
-**le signaler** plutôt que d'en inventer un.
 
 ### Stack
 
 - **Node.js ≥ 22 LTS** (poste actuel : 22.17), **Fastify**, modules **ESM**, JavaScript annoté en JSDoc.
-- Plugins : `@fastify/http-proxy` (routage), `@fastify/jwt`, `@fastify/rate-limit`,
-  `@fastify/cors`, `@scalar/fastify-api-reference` (`/docs`).
+- Plugins : `@fastify/http-proxy` (routage), `@fastify/rate-limit`, `@fastify/cors`,
+  `@scalar/fastify-api-reference` (`/docs`).
+- Vérification des jetons par JWKS : bibliothèque **à faire valider** avant tout code
+  (§7), soit `get-jwks` avec `@fastify/jwt`, soit `jose`. Ne pas choisir seul.
 - Validation : **Ajv 2020-12** (`ajv/dist/2020` + `ajv-formats`). Ne jamais utiliser
   l'import `ajv` par défaut, qui est en draft-07 et ignore en silence des mots-clés 2020-12.
 - `$ref` entre fichiers : `@apidevtools/json-schema-ref-parser` ou les bundles `dist/`.
@@ -98,6 +104,8 @@ Toute autre dépendance **doit être validée par l'utilisateur** avant son ajou
 
 - **Aucune logique métier dans la gateway.** Pas de calcul de prix, de solde ni
   d'écriture comptable. La gateway route, authentifie, trace et distribue.
+- **La gateway vérifie, elle n'émet pas.** Le plugin `auth` vérifie les jetons Keycloak et
+  construit les en-têtes `X-User-*`. Il ne voit aucun mot de passe et ne signe aucun jeton.
 - **Une fabrique `buildApp(config)`** sans effet de bord. `server.js` est le seul fichier
   qui lit `process.env` et qui appelle `listen()`. Les tests construisent une app neuve
   par test et la ferment (`t.after(() => app.close())`).
@@ -162,9 +170,17 @@ setTimeout(retry, 10000); // attend 10000 ms
 - Runner : **`node:test`** + `node:assert/strict`. Requêtes HTTP via **`app.inject()`**,
   sans ouvrir de port.
 - **Tests unitaires** (rapides, sans réseau) : signature HMAC sur un vecteur connu,
-  calendrier des tentatives, contrôle d'association (y compris `STUDRP_ADMIN` et les clés
+  calendrier des tentatives, contrôle d'association (y compris `STUDRP_ADMIN` et les jetons
   de service), nettoyage des en-têtes, validation des 18 types d'événements (un exemple
   valide par type, pris dans la section `webhooks` du contrat, plus des cas invalides).
+- **Tests d'authentification, sans Keycloak** : paire de clés RS256 générée dans le test et
+  petit serveur JWKS local sur le port `0`. Cas à couvrir :
+  - refusés : `iss` ou `aud` faux, `typ` autre que `Bearer`, `kid` inconnu, jeton expiré,
+    `alg: none`, `HS256` ;
+  - carte `associations` : plusieurs rôles dans une association, association absente (403),
+    non-membre accepté seulement avec `x-studrp-allow-non-member` ;
+  - `STUDRP_ADMIN`, et `SERVICE` (`azp` → nom du service) ;
+  - `kid` inconnu répété : le JWKS n'est pas rechargé à chaque requête.
 - **Tests de contrat** : valider les réponses de `/api/auth`, `/api/events` et
   `/api/health` contre les schémas du contrat gateway **assemblé** (Ajv 2020). Tester
   aussi les réponses d'erreur : chaque statut documenté doit être atteint par au moins un test.
@@ -186,28 +202,40 @@ Top 10 (2023)**, en particulier API1 (BOLA, contrôle d'association), API2
 (authentification), API4 (consommation de ressources) et API8 (mauvaise configuration).
 
 ### Authentification et autorisation
-- Vérifier les JWT avec un **algorithme épinglé** (`algorithms: ['HS256']`) et refuser
-  `alg: none`. Vérifier `exp` (durée de vie 1 h). Le `JWT_SECRET` fait au moins 32 octets
-  aléatoires et reste **détenu par la gateway seule**.
-- Le contrôle d'association (`{association}` de l'URL = claim `association`, sauf
-  `STUDRP_ADMIN` et les clés de service) s'applique à **chaque** requête proxifiée.
+- Vérifier les jetons Keycloak avec un **algorithme épinglé** (`algorithms: ['RS256']`) :
+  tout autre algorithme est refusé, `none` et `HS256` compris. Vérifier `iss` (URL publique
+  du realm), `aud` (contient `gateway`), `exp` et `typ: Bearer`.
+- Clés publiques lues sur le JWKS du realm et **mises en cache**. Un `kid` inconnu provoque
+  un rechargement, **limité en fréquence** : sinon, des jetons forgés suffisent à saturer
+  Keycloak. La gateway ne détient aucun secret de signature.
+- Le contrôle d'association (`{association}` de l'URL = une clé de la carte `associations`
+  du jeton, sauf `STUDRP_ADMIN`, `SERVICE` et les opérations marquées
+  `x-studrp-allow-non-member: true` dans leur contrat) s'applique à **chaque** requête proxifiée.
   Une nouvelle route sans ce contrôle est un défaut bloquant.
-- Toute comparaison de secret (clé d'API, signature HMAC, `X-Gateway-Secret`) passe par
+- `X-User-Roles` ne contient que les rôles de l'association **de l'URL**. Ne jamais y mettre
+  ceux d'une autre association.
+- `POST /api/events` : jeton de service obligatoire, et `azp` = `clientId` de la `source`
+  dans `subscriptions.yaml`.
+- Toute comparaison de secret (signature HMAC, `X-Gateway-Secret`) passe par
   `crypto.timingSafeEqual`, après vérification que les longueurs sont égales, sinon la
   fonction lève une exception. Ne jamais comparer avec `===`.
 - Routes publiques : **uniquement** celles listées dans le contrat. Tout le reste exige
-  un jeton ou une clé de service : on refuse par défaut.
+  un jeton : on refuse par défaut.
 
 ### En-têtes et proxy
-- **Supprimer** les en-têtes d'identité entrants (`X-User-Id`, `X-User-Role`,
-  `X-Association`, `X-Gateway-Secret`) **avant** d'ajouter les nôtres, quelle que soit
-  leur casse.
+- **Supprimer** les en-têtes d'identité entrants (tous les `X-User-*`, dont `X-User-Id`,
+  `X-User-Roles` et l'ancien `X-User-Role`, ainsi que `X-Association` et
+  `X-Gateway-Secret`) **avant** d'ajouter les nôtres, quelle que soit leur casse.
 - Ne pas faire confiance à un `X-Forwarded-For` fourni par le client. Configurer
   `trustProxy` explicitement selon l'hébergement (équipe 7).
 - Bloquer `/api/*/v1/webhooks/*` et `/api/*/health` depuis l'extérieur. Réserver
-  `/api/*/v1/internal/*` aux clés de service.
+  `/api/*/v1/internal/*` aux jetons de service.
+- Relayer `/auth/*` vers Keycloak, mais répondre `404` sur `/auth/admin/*` et
+  `/auth/realms/master/*` : la console d'administration ne sort jamais sur Internet.
+  Contrôler le chemin **après** normalisation (`..`, `//`, `%2e`, `%2f`).
 - Fixer une limite de taille de corps (`bodyLimit`), des timeouts en amont (5 s pour le
-  proxy, 2 s pour la santé) et des limites de débit (10/min/IP au login, 300/min par jeton).
+  proxy, 2 s pour la santé) et des limites de débit (10/min/IP sur les routes de
+  connexion de `/auth`, 300/min par jeton).
 - Configurer CORS par **liste blanche** (`CORS_ORIGINS`). Jamais `*` avec des identifiants.
 
 ### Webhooks sortants
@@ -225,9 +253,10 @@ Top 10 (2023)**, en particulier API1 (BOLA, contrôle d'association), API2
 - `.env` est ignoré par Git. Seul `.env.example` est commité, sans valeurs réelles. Les
   vrais secrets viennent de l'équipe 7.
 - pino : aucun corps de requête dans les logs, et `redact` sur
-  `req.headers.authorization`, `req.headers["x-api-key"]`,
-  `req.headers["x-gateway-secret"]` et `req.headers.cookie`. Un test vérifie que la
-  valeur loguée vaut `[Redacted]`.
+  `req.headers.authorization`, `req.headers["x-gateway-secret"]`, `req.headers.cookie` et
+  `res.headers["set-cookie"]`. Un test vérifie que la valeur loguée vaut `[Redacted]`.
+- Ne **jamais** loguer un jeton, ni le corps des réponses relayées de `/auth` (il contient
+  les jetons), ni leur query string (`code`, `state`).
 
 ### Dépendances (chaîne d'approvisionnement)
 - Commiter `package-lock.json`. Installer avec `npm ci` dans les scripts et la CI.
@@ -244,6 +273,7 @@ Top 10 (2023)**, en particulier API1 (BOLA, contrôle d'association), API2
 |---|---|---|
 | Modifier `contracts/**`, `subscriptions.yaml` | **Interdit sans accord.** S'arrêter, décrire l'écart, proposer un correctif | Les 5 autres équipes codent contre ces fichiers |
 | Ajouter une dépendance hors §2 | Demander d'abord | Taille, surface d'attaque, consigne du TP |
+| Modifier le realm, les clients ou les rôles Keycloak | Dans le dépôt `keycloak-auth`, pas dans la gateway | Une seule source pour l'identité |
 | Mettre de la logique métier dans la gateway | Interdit | Le métier appartient aux services |
 | Commiter, pousser, ouvrir une PR | Seulement sur demande | Actions visibles par l'équipe |
 | Toucher à `.env`, à des secrets, à `data/` | Interdit | Données locales et sensibles |
@@ -266,7 +296,7 @@ lieu de supposer.
   feat(events): persist pending deliveries in SQLite
   fix(proxy): strip forged X-User-Id header
   test(auth): cover STUDRP_ADMIN cross-association access
-  docs(contracts): document missing .spectral.yaml
+  docs(contracts): document X-User-Roles header
   ```
   Types : `feat`, `fix`, `test`, `docs`, `refactor`, `chore`, `ci`. Un changement
   incompatible porte `!` (`feat(events)!: …`) et un pied `BREAKING CHANGE:`.

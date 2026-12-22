@@ -8,9 +8,14 @@ info:
     administrateurs, de leurs paramètres bancaires et des tickets de support.
 
     - Consommé par : tous les services (fiche association), MONEY (paramètres bancaires),
-      BACK (tickets), gateway (connexion du personnel).
+      BACK (tickets).
     - Événements émis : `association.created`, `association.updated`, `ticket.updated`.
     - Événements reçus : `sale.*`, `payment.succeeded`, `payment.refunded`, `accounting.entry.created`, `student.anonymized`.
+
+    **Comptes de connexion** : ils sont dans Keycloak (dépôt `STUD-RP/keycloak-auth`). ADMIN crée les
+    groupes de chaque association, invite les membres du bureau et ne stocke **aucun mot de
+    passe**. Les comptes de l'équipe STUD'RP (`STUDRP_ADMIN`) ne sont **pas** gérés par cette
+    API : l'exploitant les crée dans Keycloak, et aucun service n'a le droit d'y toucher.
 
     Business model : application gratuite, commission sur chaque transaction
     (`commissionRate`, 4,5 % par défaut, **à confirmer**), hébergement de 100 €/an
@@ -26,7 +31,7 @@ tags:
   - name: Associations
     description: Paramétrage des associations clientes.
   - name: Comptes
-    description: Comptes administrateurs (bureau) des associations.
+    description: Membres du bureau des associations (comptes Keycloak).
   - name: Banque
     description: Paramètres bancaires et SumUp (données sensibles).
   - name: Commissions
@@ -34,7 +39,7 @@ tags:
   - name: Tickets
     description: Support des associations.
   - name: Interne
-    description: Routes réservées aux services (clé X-Api-Key).
+    description: Routes réservées aux services (jeton de service).
   - name: Webhooks
     description: Réception des événements poussés par la gateway.
   - name: Santé
@@ -93,6 +98,10 @@ paths:
       description: |
         Le slug devient la clé de l'association dans toutes les URL et tous les événements ;
         il ne change plus ensuite. Émet `association.created`. Rôle `STUDRP_ADMIN`.
+
+        ADMIN crée d'abord les groupes Keycloak `/associations/{slug}`, `bureau` et `student`, et
+        attache `MFA_REQUIRED` au groupe `bureau` (OTP obligatoire), puis émet l'événement :
+        STUD peut inscrire des étudiants dès sa réception.
       requestBody:
         required: true
         content:
@@ -134,7 +143,7 @@ paths:
         Accessible à tout utilisateur de l'association et à tout service.
       security:
         - bearerAuth: []
-        - serviceApiKey: []
+        - serviceToken: []
       responses:
         '200':
           description: L'association.
@@ -198,29 +207,37 @@ paths:
                 type: array
                 items: { $ref: '#/components/schemas/AdminAccount' }
               example:
-                - { accountId: 2f3e4d5c-6b7a-4891-8a0b-1c2d3e4f5a6b, email: tresorier@cnamus.example, name: Hugo Bernard, role: BUREAU, active: true }
+                - { accountId: 2f3e4d5c-6b7a-4891-8a0b-1c2d3e4f5a6b, email: tresorier@cnamus.example, name: Hugo Bernard, roles: [BUREAU], active: true }
         '401': { $ref: './common/schemas.yaml#/components/responses/Unauthorized' }
         '403': { $ref: './common/schemas.yaml#/components/responses/Forbidden' }
     post:
       tags: [Comptes]
       operationId: createAdminAccount
       summary: Créer un compte du bureau
-      description: Le mot de passe est haché par ADMIN et vérifié lors de la connexion (`realm=staff`).
+      description: |
+        Crée le compte Keycloak, l'ajoute au groupe de chaque rôle demandé et envoie une
+        invitation par e-mail (vérifier l'adresse, choisir un mot de passe). La personne
+        configure l'OTP à sa première connexion.
+
+        Si un compte existe déjà avec cet e-mail (un étudiant, par exemple), il est réutilisé, sans
+        nouvelle invitation. `409` si la personne a déjà ces rôles dans l'association.
+        `STUDRP_ADMIN` est refusé (`422`).
       requestBody:
         required: true
         content:
           application/json:
             schema: { $ref: '#/components/schemas/AdminAccountCreate' }
-            example: { email: tresorier@cnamus.example, name: Hugo Bernard, role: BUREAU, password: un-mot-de-passe-solide }
+            example: { email: tresorier@cnamus.example, firstName: Hugo, lastName: Bernard, roles: [BUREAU] }
       responses:
         '201':
           description: Compte créé.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/AdminAccount' }
-              example: { accountId: 2f3e4d5c-6b7a-4891-8a0b-1c2d3e4f5a6b, email: tresorier@cnamus.example, name: Hugo Bernard, role: BUREAU, active: true }
+              example: { accountId: 2f3e4d5c-6b7a-4891-8a0b-1c2d3e4f5a6b, email: tresorier@cnamus.example, name: Hugo Bernard, roles: [BUREAU], active: true }
         '401': { $ref: './common/schemas.yaml#/components/responses/Unauthorized' }
         '409': { $ref: './common/schemas.yaml#/components/responses/Conflict' }
+        '422': { $ref: './common/schemas.yaml#/components/responses/Unprocessable' }
 
   /v1/associations/{association}/bank-settings:
     parameters:
@@ -497,10 +514,10 @@ paths:
       operationId: getBankSettingsForMoney
       summary: Paramètres bancaires pour MONEY
       description: |
-        Seule route qui renvoie les secrets SumUp en clair, et seulement à la clé de service
-        de MONEY. Jamais exposée aux navigateurs, jamais dans un événement.
+        Seule route qui renvoie les secrets SumUp en clair, et seulement au jeton de service
+        de MONEY (`X-User-Id: money`). Jamais exposée aux navigateurs, jamais dans un événement.
       security:
-        - serviceApiKey: []
+        - serviceToken: []
       responses:
         '200':
           description: Paramètres complets et taux de commission.
@@ -517,43 +534,6 @@ paths:
         '401': { $ref: './common/schemas.yaml#/components/responses/Unauthorized' }
         '403': { $ref: './common/schemas.yaml#/components/responses/Forbidden' }
         '404': { $ref: './common/schemas.yaml#/components/responses/NotFound' }
-
-  /v1/internal/auth/verify:
-    post:
-      tags: [Interne]
-      operationId: verifyStaffCredentials
-      summary: Vérifier un mot de passe du personnel
-      description: |
-        Appelé uniquement par la gateway lors de `POST /api/auth/login` avec `realm=staff`
-        (bureau d'une association ou équipe STUD'RP).
-      security:
-        - serviceApiKey: []
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required: [association, email, password]
-              properties:
-                association: { $ref: './common/schemas.yaml#/components/schemas/AssociationSlug' }
-                email: { type: string, format: email }
-                password: { type: string, writeOnly: true }
-            example: { association: cnamus, email: tresorier@cnamus.example, password: un-mot-de-passe-solide }
-      responses:
-        '200':
-          description: Identité confirmée.
-          content:
-            application/json:
-              schema:
-                type: object
-                required: [userId, role, name]
-                properties:
-                  userId: { $ref: './common/schemas.yaml#/components/schemas/Uuid' }
-                  role: { $ref: './common/schemas.yaml#/components/schemas/UserRole' }
-                  name: { type: string }
-              example: { userId: 2f3e4d5c-6b7a-4891-8a0b-1c2d3e4f5a6b, role: BUREAU, name: Hugo Bernard }
-        '401': { $ref: './common/schemas.yaml#/components/responses/Unauthorized' }
 
   /v1/webhooks/events:
     post:
@@ -574,7 +554,7 @@ paths:
 components:
   securitySchemes:
     bearerAuth: { $ref: './common/schemas.yaml#/components/securitySchemes/bearerAuth' }
-    serviceApiKey: { $ref: './common/schemas.yaml#/components/securitySchemes/serviceApiKey' }
+    serviceToken: { $ref: './common/schemas.yaml#/components/securitySchemes/serviceToken' }
   parameters:
     TicketId:
       name: ticketId
@@ -640,21 +620,32 @@ components:
         pagination: { $ref: './common/schemas.yaml#/components/schemas/Pagination' }
     AdminAccount:
       type: object
-      required: [accountId, email, name, role, active]
+      required: [accountId, email, name, roles, active]
       properties:
-        accountId: { $ref: './common/schemas.yaml#/components/schemas/Uuid' }
+        accountId:
+          $ref: './common/schemas.yaml#/components/schemas/Uuid'
+          description: '`sub` du compte Keycloak.'
         email: { type: string, format: email }
         name: { type: string }
-        role: { type: string, enum: [BUREAU, STUDRP_ADMIN] }
-        active: { type: boolean }
+        roles: { $ref: '#/components/schemas/StaffRoles' }
+        active: { type: boolean, description: Compte activé dans Keycloak. }
     AdminAccountCreate:
       type: object
-      required: [email, name, role, password]
+      required: [email, firstName, lastName, roles]
       properties:
         email: { type: string, format: email }
-        name: { type: string }
-        role: { type: string, enum: [BUREAU, STUDRP_ADMIN] }
-        password: { type: string, minLength: 10, writeOnly: true }
+        firstName: { type: string, minLength: 1 }
+        lastName: { type: string, minLength: 1 }
+        roles: { $ref: '#/components/schemas/StaffRoles' }
+    StaffRoles:
+      type: array
+      description: |
+        Rôles dans cette association. `BUREAU` est le seul qu'ADMIN peut donner aujourd'hui ; un
+        nouveau rôle (trésorier, caissier…) demande d'abord une mise à jour du realm. `STUDENT`
+        est géré par STUD.
+      minItems: 1
+      uniqueItems: true
+      items: { type: string, enum: [BUREAU] }
     BankSettings:
       type: object
       required: [iban, sumupMerchantCode, sumupApiKey]
