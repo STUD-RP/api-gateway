@@ -148,7 +148,7 @@ paths:
       tags: [Catalogue]
       operationId: getCatalogItem
       summary: Lire une référence
-      description: Prix, TVA et quantité en stock.
+      description: Prix, TVA et quantité en stock. Accessible au rôle `SERVICE` (RMS).
       responses:
         '200':
           description: La référence.
@@ -207,7 +207,9 @@ paths:
       tags: [Événements]
       operationId: listAssoEvents
       summary: Lister les événements
-      description: La caisse demande `status=OPEN` pour rattacher ses ventes à l'événement en cours.
+      description: |
+        La caisse demande `status=OPEN` pour rattacher ses ventes à l'événement en cours.
+        Accessible au rôle `SERVICE` (RMS).
       parameters:
         - name: status
           in: query
@@ -274,7 +276,7 @@ paths:
       tags: [Événements]
       operationId: getAssoEvent
       summary: Lire un événement
-      description: Détail d'un événement.
+      description: Détail d'un événement. Accessible au rôle `SERVICE` (RMS).
       responses:
         '200':
           description: L'événement.
@@ -712,6 +714,10 @@ paths:
         Reçoit `association.*`, `student.*`, `membership.paid`, `sale.*`, `payment.succeeded`, `payment.refunded`, `ticket.updated`.
         Génère les écritures selon le tableau de l'introduction. Une écriture par `sourceEventId`
         au plus, même si l'événement est livré deux fois.
+
+        `sale.cancelled` reçu avant `sale.recorded` : BACK garde l'annulation et répond `200`.
+        À l'arrivée de `sale.recorded`, il passe l'écriture de vente puis sa contre-passation ;
+        le stock revient à son niveau de départ.
       security: []
       parameters:
         - $ref: './common/events.yaml#/components/parameters/EventIdHeader'

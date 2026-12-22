@@ -858,6 +858,10 @@ webhooks:
 
         Contre-passation : BACK inverse l''écriture et remet le stock, STUD recrédite un paiement ACCOUNT.
 
+
+        Peut arriver avant `sale.recorded` : l''abonné garde l''annulation, répond `200`, puis l''applique à l''arrivée
+        de la vente.
+
         '
       parameters:
       - $ref: ./common/events.yaml#/components/parameters/EventIdHeader

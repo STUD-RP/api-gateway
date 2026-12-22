@@ -12,6 +12,10 @@ info:
     puis poussé par la gateway à chaque abonné (voir `subscriptions.yaml`).
     Livraison « au moins une fois », ordre non garanti : chaque abonné ignore
     un `id` déjà traité.
+
+    `sale.cancelled` peut donc arriver avant le `sale.recorded` de la même vente. L'abonné
+    garde l'annulation, répond `200`, puis l'applique à l'arrivée de `sale.recorded`. Une
+    vente annulée ne compte jamais comme valide, quel que soit l'ordre de réception.
 paths: {}
 components:
   parameters:
